@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "かさね窓"
 APP_ID = "KasaneMado"
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
 BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
@@ -411,6 +411,47 @@ def detect_vaapi():
     return ""
 
 
+def list_drives():
+    """光学ドライブ（/dev/sr0 など）の一覧。"""
+    return [str(p) for p in sorted(Path("/dev").glob("sr[0-9]*"))]
+
+
+def media_info(dev):
+    """xorrisoでドライブに入っているディスクを調べる。
+    戻り値: {"ok":bool, "kind":str, "blank":bool, "rewritable":bool, "space":バイト数, "text":説明}"""
+    info = {"ok": False, "kind": "", "blank": False, "rewritable": False, "space": 0, "text": ""}
+    if not shutil.which("xorriso"):
+        info["text"] = "xorrisoが入っていません（sudo apt install xorriso）"
+        return info
+    try:
+        r = subprocess.run(["xorriso", "-outdev", dev, "-toc", "-tell_media_space"],
+                           capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        info["text"] = f"ドライブを調べられませんでした：{e}"
+        return info
+    out = r.stdout + r.stderr
+    status = ""
+    for line in out.splitlines():
+        if line.startswith("Media current:"):
+            info["kind"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Media status :"):
+            status = line.split(":", 1)[1].strip()
+        elif line.startswith("Media space  :"):
+            m = re.search(r"(\d+)s", line)
+            if m:
+                info["space"] = int(m.group(1)) * 2048
+    k = info["kind"].lower()
+    if not info["kind"] or "not present" in status or k in ("none", "is not present", ""):
+        info["text"] = "ディスクが入っていません"
+        return info
+    info["blank"] = "blank" in status
+    info["rewritable"] = ("-re" in k or "rw" in k or "overwrite" in k)
+    info["ok"] = True
+    state = "空" if info["blank"] else "書き込み済み"
+    info["text"] = f"{info['kind']}（{state}）　書ける量 {fmt_size(info['space'])}"
+    return info
+
+
 def copy_problem(infos):
     """映像をそのまま使えない理由を返す。使えるなら空文字。"""
     bad = [Path(i["path"]).name for i in infos if not can_copy_video(i)]
@@ -441,11 +482,13 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {VERSION} － 動画をBlu-ray（BDMV）にまとめる")
-        self.resize(900, 680)
+        self.resize(920, 800)
         self.setAcceptDrops(True)
         self.settings = QSettings(APP_ID, APP_ID)
 
         self.proc = None
+        self.burning = False
+        self.burn_dev = ""
         self.steps = []
         self.step_index = 0
         self.work_dir = None
@@ -498,7 +541,28 @@ class MainWindow(QWidget):
         self.out_type = QComboBox()
         self.out_type.addItem("BDMVフォルダ（K3bなどで焼く）", "folder")
         self.out_type.addItem("ISOファイル（1つのファイル）", "iso")
+        self.out_type.addItem("ディスクに書き込む（ISOを作ってそのまま焼く）", "burn")
         fl.addRow("出力の形", self.out_type)
+
+        drow = QHBoxLayout()
+        self.drive_box = QComboBox()
+        self.drive_box.setMinimumWidth(110)
+        db = QPushButton("ディスクを調べる")
+        db.clicked.connect(self.check_media)
+        self.media_label = QLabel("")
+        drow.addWidget(self.drive_box)
+        drow.addWidget(db)
+        drow.addWidget(self.media_label, 1)
+        fl.addRow("書き込むドライブ", drow)
+        brow = QHBoxLayout()
+        self.verify_box = QCheckBox("書いたあと読み比べて確かめる（時間が倍くらいかかります）")
+        self.verify_box.setChecked(self.settings.value("verify", "true") == "true")
+        self.del_iso_box = QCheckBox("焼けたらISOを消す")
+        brow.addWidget(self.verify_box)
+        brow.addWidget(self.del_iso_box)
+        brow.addStretch()
+        fl.addRow("", brow)
+        self.refresh_drives()
 
         orow = QHBoxLayout()
         self.out_edit = QLineEdit(self.settings.value("out_dir", str(Path.home() / "Videos")))
@@ -555,7 +619,12 @@ class MainWindow(QWidget):
         self.stop_btn = QPushButton("中止")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.cancel)
+        self.burn_btn = QPushButton("ISOを焼く…")
+        self.burn_btn.setMinimumHeight(40)
+        self.burn_btn.setToolTip("前に作ったISOファイルを、ディスクに書き込むだけ")
+        self.burn_btn.clicked.connect(self.burn_existing)
         rrow.addWidget(self.run_btn, 3)
+        rrow.addWidget(self.burn_btn, 1)
         rrow.addWidget(self.stop_btn, 1)
         lay.addLayout(rrow)
 
@@ -669,6 +738,62 @@ class MainWindow(QWidget):
         if d:
             self.out_edit.setText(d)
 
+    def refresh_drives(self):
+        cur = self.drive_box.currentText()
+        self.drive_box.clear()
+        drives = list_drives()
+        self.drive_box.addItems(drives)
+        if cur in drives:
+            self.drive_box.setCurrentText(cur)
+        if not drives:
+            self.media_label.setText("光学ドライブが見つかりません")
+
+    def check_media(self):
+        self.refresh_drives()
+        dev = self.drive_box.currentText()
+        if not dev:
+            return None
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.media_label.setText("調べています…")
+        QApplication.processEvents()
+        try:
+            info = media_info(dev)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.media_label.setText(info["text"])
+        return info
+
+    def confirm_media(self, iso_size=0):
+        """書き込む前のディスク確認。よければTrue。"""
+        if not shutil.which("xorriso"):
+            QMessageBox.warning(self, APP_NAME, "書き込みに使う xorriso が入っていません。\n"
+                                "端末で  sudo apt install xorriso  を実行してください。")
+            return False
+        info = self.check_media()
+        if info is None:
+            QMessageBox.warning(self, APP_NAME, "光学ドライブが見つかりません。")
+            return False
+        if not info["ok"]:
+            QMessageBox.warning(self, APP_NAME, info["text"] + "\nディスクを入れてから、もう一度押してください。")
+            return False
+        if not info["blank"]:
+            if not info["rewritable"]:
+                QMessageBox.warning(self, APP_NAME, "このディスクはもう書き込み済みです（BD-Rなどは1回しか書けません）。\n"
+                                    "新しいディスクを入れてください。")
+                return False
+            r = QMessageBox.question(self, APP_NAME,
+                                     f"{info['kind']} に入っている中身は、すべて消えて上書きされます。\n"
+                                     "よろしいですか？")
+            if r != QMessageBox.Yes:
+                return False
+        if iso_size and info["space"] and iso_size > info["space"]:
+            QMessageBox.warning(self, APP_NAME, f"ISO（{fmt_size(iso_size)}）がディスク"
+                                f"（{fmt_size(info['space'])}）に入りません。")
+            return False
+        self.burn_dev = self.drive_box.currentText()
+        self.burn_space = info["space"]
+        return True
+
     def open_ts_setup(self):
         dlg = TsSetupDialog(self, self.ts_edit.text().strip())
         if dlg.exec() == QDialog.Accepted and dlg.path:
@@ -726,7 +851,11 @@ class MainWindow(QWidget):
 
         name = "".join(c for c in self.name_edit.text().strip() if c.isalnum() or c in "_-") or "MY_BLURAY"
         out_dir = Path(self.out_edit.text()).expanduser()
-        if self.out_type.currentData() == "iso":
+        self.burning = self.out_type.currentData() == "burn"
+        self.iso_made_here = self.burning
+        if self.burning and not self.confirm_media():
+            return
+        if self.out_type.currentData() in ("iso", "burn"):
             self.target = out_dir / f"{name}.iso"
         else:
             self.target = out_dir / name
@@ -761,6 +890,11 @@ class MainWindow(QWidget):
         self.cancelled = False
         self.step_index = 0
         self.steps = [("ffmpeg", i) for i in range(len(infos))] + [("tsmuxer", None)]
+        if self.burning:
+            self.steps.append(("burn", None))
+            if self.verify_box.isChecked():
+                self.steps.append(("verify", None))
+        self.settings.setValue("verify", "true" if self.verify_box.isChecked() else "false")
 
         self.log.clear()
         self.say(f"■ {APP_NAME} {VERSION}　{len(infos)}本 → {self.target}")
@@ -781,6 +915,7 @@ class MainWindow(QWidget):
 
     def set_running(self, on):
         self.run_btn.setEnabled(not on)
+        self.burn_btn.setEnabled(not on)
         self.stop_btn.setEnabled(on)
         self.tree.setEnabled(not on)
         self.keep_awake(on)
@@ -827,8 +962,12 @@ class MainWindow(QWidget):
         kind, idx = self.steps[self.step_index]
         if kind == "ffmpeg":
             self.run_ffmpeg(idx)
-        else:
+        elif kind == "tsmuxer":
             self.run_tsmuxer()
+        elif kind == "burn":
+            self.run_burn()
+        elif kind == "verify":
+            self.run_verify()
 
     def run_ffmpeg(self, idx):
         info = self.infos_run[idx]
@@ -962,6 +1101,80 @@ class MainWindow(QWidget):
         self.step_index += 1
         self.next_step()
 
+    # ---------------------------------------------------- 書き込み
+    def burn_existing(self):
+        f, _ = QFileDialog.getOpenFileName(self, "焼くISOファイルを選ぶ", self.out_edit.text(),
+                                           "ISO (*.iso);;すべて (*)")
+        if not f:
+            return
+        iso = Path(f)
+        if not self.confirm_media(iso.stat().st_size):
+            return
+        self.target = iso
+        self.burning = True
+        self.iso_made_here = False
+        self.work_dir = None
+        self.cancelled = False
+        self.step_index = 0
+        self.steps = [("burn", None)] + ([("verify", None)] if self.verify_box.isChecked() else [])
+        self.log.clear()
+        self.say(f"■ {APP_NAME} {VERSION}　ISOを焼きます: {iso} → {self.burn_dev}")
+        self.set_running(True)
+        self.next_step()
+
+    def run_burn(self):
+        iso = self.target
+        size = iso.stat().st_size
+        if self.burn_space and size > self.burn_space:
+            return self.fail(f"ISO（{fmt_size(size)}）がディスク（{fmt_size(self.burn_space)}）に入りません。"
+                             f"\nISOは残してあります: {iso}")
+        self.status.setText(f"ディスクに書き込んでいます（{fmt_size(size)}）… 途中で止めないでください")
+        self.say(f"\n▶ 書き込みます: {iso.name} → {self.burn_dev}")
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.start_proc("xorriso", ["-as", "cdrecord", "-v", f"dev={self.burn_dev}",
+                                    "blank=as_needed", "stream_recording=on", str(iso)],
+                        self.on_burn_out, self.on_burn_done)
+
+    def on_burn_out(self, text):
+        for line in text.splitlines():
+            m = re.search(r"(\d+)\s+of\s+(\d+)\s+MB written", line)
+            if m:
+                done, total = int(m.group(1)), int(m.group(2))
+                if total:
+                    self.bar.setValue(int(done * 100 / total))
+                    self.status.setText(f"書き込み中… {done:,} / {total:,} MB")
+            elif line.strip() and "UPDATE" not in line:
+                self.say("  " + line.strip())
+
+    def on_burn_done(self, ok):
+        if not ok:
+            return self.fail("ディスクへの書き込みに失敗しました。下のログを見てください。"
+                             f"\nISOは残してあります: {self.target}")
+        self.say("  ✓ 書き込みが終わりました")
+        self.bar.setValue(100)
+        self.step_index += 1
+        self.next_step()
+
+    def run_verify(self):
+        size = self.target.stat().st_size
+        self.status.setText("書いた中身をISOと読み比べています…（しばらくかかります）")
+        self.say("\n▶ 読み比べて確かめます")
+        self.bar.setRange(0, 0)
+        dev = self.burn_dev[6:] if self.burn_dev.startswith("stdio:") else self.burn_dev
+        self.start_proc("cmp", ["-n", str(size), str(self.target), dev],
+                        lambda t: [self.say("  " + l) for l in t.splitlines() if l.strip()],
+                        self.on_verify_done)
+
+    def on_verify_done(self, ok):
+        self.bar.setRange(0, 100)
+        if not ok:
+            return self.fail("読み比べたら、ISOと違うところがありました。ディスクに問題があるかもしれません。"
+                             f"\nISOは残してあります: {self.target}")
+        self.say("  ✓ ISOとまったく同じに書けています")
+        self.step_index += 1
+        self.next_step()
+
     # ---------------------------------------------------- プロセスの共通処理
     def start_proc(self, program, args, on_out, on_done):
         self.proc = QProcess(self)
@@ -1007,7 +1220,15 @@ class MainWindow(QWidget):
         self.proc.start(program, args)
 
     def cancel(self):
+        kind = self.steps[self.step_index][0] if self.steps and self.step_index < len(self.steps) else ""
+        if kind == "burn":
+            r = QMessageBox.question(self, APP_NAME,
+                                     "書き込みの途中です。止めると、このディスクは読めなくなります。\n"
+                                     "（BD-REなら、もう一度書き込めば使えます）\n止めますか？")
+            if r != QMessageBox.Yes:
+                return
         self.cancelled = True
+        self.bar.setRange(0, 100)
         if self.proc and self.proc.state() != QProcess.NotRunning:
             self.proc.kill()
             self.proc.waitForFinished(3000)
@@ -1020,7 +1241,9 @@ class MainWindow(QWidget):
         self.say("\n✗ " + msg)
         self.status.setText("失敗しました。")
         self.set_running(False)
-        self.say(f"  作業フォルダは残しています: {self.work_dir}")
+        self.bar.setRange(0, 100)
+        if self.work_dir:
+            self.say(f"  作業フォルダは残しています: {self.work_dir}")
         self.save_log()
         if self.maybe_shutdown("✗ 作成に失敗しました。\n" + msg + "\n（ログは ~/.cache/kasanemado/last-log.txt に残します）"):
             return
@@ -1031,7 +1254,10 @@ class MainWindow(QWidget):
             shutil.rmtree(self.work_dir, ignore_errors=True)
 
     def finish_ok(self):
+        self.bar.setRange(0, 100)
         self.bar.setValue(100)
+        if getattr(self, "burning", False):
+            return self.finish_burn()
         size = dir_size(self.target) if self.target.exists() else 0
         if size <= BD25_LIMIT:
             disc = "BD-R 25GB に入ります。"
@@ -1050,6 +1276,24 @@ class MainWindow(QWidget):
         if self.maybe_shutdown(f"✓ 完成しました！\n{self.target}\n{fmt_size(size)}　{disc}"):
             return
         QMessageBox.information(self, APP_NAME, f"完成しました！\n{self.target}\n\n{fmt_size(size)}　{disc}")
+
+    def finish_burn(self):
+        QProcess.startDetached("eject", [self.burn_dev])
+        msg = f"ディスクに書き込みました（{self.burn_dev}）。"
+        self.say(f"\n■ {msg}")
+        if self.iso_made_here and self.del_iso_box.isChecked() and self.target.exists():
+            self.target.unlink()
+            self.say(f"  ISOを消しました: {self.target}")
+        else:
+            self.say(f"  ISOは残しています: {self.target}")
+        self.status.setText("書き込み完了：ディスクを取り出しました")
+        if self.work_dir:
+            self.cleanup()
+        self.set_running(False)
+        self.save_log()
+        if self.maybe_shutdown("✓ " + msg):
+            return
+        QMessageBox.information(self, APP_NAME, "✓ " + msg + "\nディスクを取り出しました。")
 
     def closeEvent(self, e):
         if self.proc and self.proc.state() != QProcess.NotRunning:

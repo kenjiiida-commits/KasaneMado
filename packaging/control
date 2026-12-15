@@ -4,7 +4,7 @@ Section: video
 Priority: optional
 Architecture: all
 Depends: python3, ffmpeg
-Recommends: python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, xdg-user-dirs
+Recommends: python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, xdg-user-dirs, xorriso
 Maintainer: Kenji Iida <kenjiiida2210@gmail.com>
 Homepage: https://github.com/kenjiiida-commits
 Description: Combine MP4 videos into a Blu-ray (BDMV) folder or ISO
