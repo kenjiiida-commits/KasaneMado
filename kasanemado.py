@@ -10,6 +10,7 @@ License: MIT
 """
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -32,7 +33,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "かさね窓"
 APP_ID = "KasaneMado"
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
 BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
@@ -40,6 +41,29 @@ BD50_LIMIT = 46.6 * 1024**3
 
 
 # ---------------------------------------------------------------- 調べる道具
+def rate(txt):
+    """'30000/1001' のような文字を数にする。"""
+    try:
+        num, den = (str(txt) + "/1").split("/")[:2]
+        return float(num) / float(den) if float(den) else 0.0
+    except ValueError:
+        return 0.0
+
+
+BD_RATES = [(24000 / 1001, "24000/1001"), (24.0, "24"), (25.0, "25"), (30000 / 1001, "30000/1001")]
+
+
+def bd_fps(fps):
+    """Blu-rayで使えるフレームレートのうち、いちばん近いものを返す（文字, 数）。
+    50や60のような速いものは半分にして考える（1080pで使えるのは30まで）。"""
+    if fps > 31:
+        fps /= 2
+    if fps <= 0:
+        fps = 30000 / 1001
+    val, txt = min(BD_RATES, key=lambda r: abs(r[0] - fps))
+    return txt, val
+
+
 def probe(path):
     """ffprobeで動画の情報を調べる。失敗したらNone。"""
     try:
@@ -59,12 +83,15 @@ def probe(path):
         if s.get("codec_type") == "video" and info["v"] is None:
             if s.get("disposition", {}).get("attached_pic"):
                 continue  # カバー画像は飛ばす
-            num, den = (s.get("r_frame_rate", "0/1") + "/1").split("/")[:2]
-            fps = float(num) / float(den) if float(den) else 0.0
+            rfps = rate(s.get("r_frame_rate", "0/1"))
+            afps = rate(s.get("avg_frame_rate", "0/1"))
+            # フレームの間隔が一定でない動画（可変フレームレート）か
+            vfr = afps > 0 and rfps > 0 and abs(rfps - afps) / max(rfps, afps) > 0.01
+            fps = afps if (vfr or not rfps) else rfps
             info["v"] = {
                 "codec": s.get("codec_name", "?"),
                 "w": s.get("width", 0), "h": s.get("height", 0),
-                "fps": fps, "fps_str": s.get("r_frame_rate", "0/1"),
+                "fps": fps, "fps_str": s.get("r_frame_rate", "0/1"), "vfr": vfr,
                 "profile": s.get("profile", ""),
                 "level": s.get("level", 0),
                 "pix_fmt": s.get("pix_fmt", ""),
@@ -356,6 +383,8 @@ def can_copy_video(info):
         return False
     if v["pix_fmt"] not in ("yuv420p", "yuvj420p"):
         return False
+    if v.get("vfr"):
+        return False
     if v["level"] and v["level"] > 41:
         return False
     return True
@@ -386,7 +415,8 @@ def copy_problem(infos):
     """映像をそのまま使えない理由を返す。使えるなら空文字。"""
     bad = [Path(i["path"]).name for i in infos if not can_copy_video(i)]
     if bad:
-        return "H.264以外などで、そのまま使えない動画があります：\n" + "\n".join(bad)
+        return ("H.264以外や、フレームの間隔が一定でない（可変fps）など、"
+                "そのまま使えない動画があります：\n" + "\n".join(bad))
     first = infos[0]["v"]
     diff = []
     for i in infos[1:]:
@@ -535,7 +565,7 @@ class MainWindow(QWidget):
         lay.addWidget(self.bar)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(3000)
+        self.log.setMaximumBlockCount(20000)
         lay.addWidget(self.log, 2)
 
         if not shutil.which("ffmpeg"):
@@ -620,7 +650,9 @@ class MainWindow(QWidget):
                 it = self.tree.topLevelItem(n)
                 i = it.data(0, Qt.UserRole)
                 v = i["v"]
-                if not can_copy_video(i):
+                if v.get("vfr"):
+                    txt = "作り直し（可変fps）"
+                elif not can_copy_video(i):
                     txt = "作り直し（形式）"
                 elif (v["w"], v["h"]) != (first["w"], first["h"]):
                     txt = "作り直し（サイズ違い）"
@@ -736,8 +768,7 @@ class MainWindow(QWidget):
         if mode == "copy":
             self.say("  映像：そのまま使います（速い）")
         else:
-            f = infos[0]["v"]
-            self.say(f"  映像：1920x1080・{f['fps']:.3f}fps に作り直します（確実）")
+            self.say(f"  映像：1920x1080・{bd_fps(infos[0]['v']['fps'])[1]:.3f}fps に作り直します（確実）")
             if problem:
                 self.say("  理由：" + problem.splitlines()[0])
             if self.gpu_dev:
@@ -773,6 +804,7 @@ class MainWindow(QWidget):
         try:
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             p = LOG_DIR / "last-log.txt"
+            self.say(f"  ログを保存しました: {p}")
             p.write_text(self.log.toPlainText(), encoding="utf-8")
             return p
         except Exception:
@@ -782,9 +814,6 @@ class MainWindow(QWidget):
         """電源を切る設定なら、数えてから切る。切るならTrue。"""
         if not self.shutdown_box.isChecked():
             return False
-        p = self.save_log()
-        if p:
-            self.say(f"  ログを保存しました: {p}")
         self.shutdown_dlg = ShutdownDialog(self, text)
         self.shutdown_dlg.show()
         return True
@@ -825,8 +854,8 @@ class MainWindow(QWidget):
             args += ["-c:v", "copy"]
         else:
             first = self.infos_run[0]["v"]
-            fps = first["fps_str"]
-            g = max(1, round(first["fps"])) if first["fps"] else 24
+            fps, fps_val = bd_fps(first["fps"])
+            g = max(1, round(fps_val))
             vf = ("scale=1920:1080:force_original_aspect_ratio=decrease,"
                   "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=" + fps)
             if self.gpu_dev:
@@ -848,10 +877,10 @@ class MainWindow(QWidget):
 
         # つなぎ目で困らないよう、全部の動画のチャンネル数をそろえる（最低2ch・最大5.1ch）
         ch = max([2] + [min(i["a"]["ch"] or 2, 6) for i in self.infos_run if i["a"]])
-        args += ["-c:a", "ac3", "-b:a", self.abitrate.currentData(),
-                 "-ar", "48000", "-ac", str(ch)]
-        if not has_audio:
-            args += ["-shortest"]
+        # 音声の時刻の乱れ（重なり・すき間）を直し、長さを映像にぴったり合わせる
+        args += ["-af", "aresample=async=1:first_pts=0,apad",
+                 "-c:a", "ac3", "-b:a", self.abitrate.currentData(),
+                 "-ar", "48000", "-ac", str(ch), "-shortest"]
         args += [str(dst)]
 
         self.start_proc("ffmpeg", args, self.on_ffmpeg_out, self.on_ffmpeg_done)
@@ -941,16 +970,28 @@ class MainWindow(QWidget):
         def read_out():
             on_out(bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace"))
 
+        self.repeats = {}
+
         def read_err():
             txt = bytes(self.proc.readAllStandardError()).decode("utf-8", "replace")
             for line in txt.splitlines():
                 if line.strip():
                     if program == "ffmpeg":
-                        self.say("  " + line)
+                        # 同じ警告が何千回も出てログが埋まらないよう、4回目からは数えるだけにする
+                        key = re.sub(r"0x[0-9a-f]+|\d+", "#", line)
+                        n = self.repeats.get(key, 0) + 1
+                        self.repeats[key] = n
+                        if n <= 3:
+                            self.say("  " + line)
+                        elif n == 4:
+                            self.say("  （同じ警告がまだ出ています。数だけ数えます）")
                     else:
                         on_out(line)
 
         def done(code, status):
+            many = [(k, n) for k, n in self.repeats.items() if n > 3]
+            for k, n in many:
+                self.say(f"  （警告 {n} 回：{k.strip()[:90]}）")
             if self.cancelled:
                 return
             on_done(status == QProcess.NormalExit and code == 0)
@@ -980,6 +1021,7 @@ class MainWindow(QWidget):
         self.status.setText("失敗しました。")
         self.set_running(False)
         self.say(f"  作業フォルダは残しています: {self.work_dir}")
+        self.save_log()
         if self.maybe_shutdown("✗ 作成に失敗しました。\n" + msg + "\n（ログは ~/.cache/kasanemado/last-log.txt に残します）"):
             return
         QMessageBox.critical(self, APP_NAME, msg)
@@ -1004,6 +1046,7 @@ class MainWindow(QWidget):
         self.status.setText(f"完成：{self.target.name}（{fmt_size(size)}）")
         self.cleanup()
         self.set_running(False)
+        self.save_log()
         if self.maybe_shutdown(f"✓ 完成しました！\n{self.target}\n{fmt_size(size)}　{disc}"):
             return
         QMessageBox.information(self, APP_NAME, f"完成しました！\n{self.target}\n\n{fmt_size(size)}　{disc}")
