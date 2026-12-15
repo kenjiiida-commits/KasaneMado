@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "かさね窓"
 APP_ID = "KasaneMado"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
 BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
@@ -313,6 +313,23 @@ def can_copy_video(info):
     return True
 
 
+def copy_problem(infos):
+    """映像をそのまま使えない理由を返す。使えるなら空文字。"""
+    bad = [Path(i["path"]).name for i in infos if not can_copy_video(i)]
+    if bad:
+        return "H.264以外などで、そのまま使えない動画があります：\n" + "\n".join(bad)
+    first = infos[0]["v"]
+    diff = []
+    for i in infos[1:]:
+        v = i["v"]
+        if (v["w"], v["h"], v["fps_str"]) != (first["w"], first["h"], first["fps_str"]):
+            diff.append(f'{Path(i["path"]).name}（{v["w"]}x{v["h"]} {v["fps"]:.3f}fps）')
+    if diff:
+        return (f'1本目（{first["w"]}x{first["h"]} {first["fps"]:.3f}fps）と、画面サイズか'
+                "フレームレートが違う動画があります：\n" + "\n".join(diff))
+    return ""
+
+
 def dir_size(p):
     p = Path(p)
     if p.is_file():
@@ -354,7 +371,7 @@ class MainWindow(QWidget):
         for text, fn in (("追加…", self.add_dialog), ("削除", self.remove_sel),
                          ("▲ 上へ", lambda: self.move_sel(-1)),
                          ("▼ 下へ", lambda: self.move_sel(1)),
-                         ("全部消す", self.tree.clear)):
+                         ("全部消す", lambda: (self.tree.clear(), self.update_total()))):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -369,6 +386,7 @@ class MainWindow(QWidget):
         fl = QFormLayout(box2)
 
         self.mode = QComboBox()
+        self.mode.addItem("おまかせ：そろっていれば速く、混ざっていれば作り直す（おすすめ）", "auto")
         self.mode.addItem("速い：映像はそのまま（H.264のみ・全部同じ画面サイズの時）", "copy")
         self.mode.addItem("確実：映像もBlu-ray向けに作り直す（時間がかかります）", "encode")
         fl.addRow("映像", self.mode)
@@ -482,7 +500,7 @@ class MainWindow(QWidget):
                     p.name, fmt_time(info["duration"])[:8],
                     f'{v["codec"]} {v["w"]}x{v["h"]} {v["fps"]:.3f}fps',
                     f'{a["codec"]} {a["ch"]}ch' if a else "なし（無音を入れます）",
-                    "そのまま可" if can_copy_video(info) else "作り直しが必要",
+                    "",
                 ])
                 it.setData(0, Qt.UserRole, info)
                 it.setToolTip(0, str(p))
@@ -506,6 +524,7 @@ class MainWindow(QWidget):
             self.tree.takeTopLevelItem(i)
             self.tree.insertTopLevelItem(j, it)
             self.tree.setCurrentItem(it)
+            self.update_total()
 
     def infos(self):
         return [self.tree.topLevelItem(i).data(0, Qt.UserRole)
@@ -515,6 +534,21 @@ class MainWindow(QWidget):
         inf = self.infos()
         total = sum(i["duration"] for i in inf)
         self.total_label.setText(f"合計 {len(inf)}本・{fmt_time(total)[:8]}")
+        if inf:
+            first = inf[0]["v"]
+            for n in range(self.tree.topLevelItemCount()):
+                it = self.tree.topLevelItem(n)
+                i = it.data(0, Qt.UserRole)
+                v = i["v"]
+                if not can_copy_video(i):
+                    txt = "作り直し（形式）"
+                elif (v["w"], v["h"]) != (first["w"], first["h"]):
+                    txt = "作り直し（サイズ違い）"
+                elif v["fps_str"] != first["fps_str"]:
+                    txt = "作り直し（fps違い）"
+                else:
+                    txt = "そのまま可"
+                it.setText(4, txt)
         self.status.setText("準備ができたら「3. Blu-rayを作る」を押してください。" if inf
                             else "動画を追加してください。")
 
@@ -546,18 +580,6 @@ class MainWindow(QWidget):
         ts = self.ts_edit.text().strip()
         if not ts or not os.access(ts, os.X_OK) or not test_tsmuxer(ts):
             return "TSMUXER"
-        if mode == "copy":
-            bad = [Path(i["path"]).name for i in infos if not can_copy_video(i)]
-            if bad:
-                return ("次の動画は映像をそのまま使えません。\n「確実：映像も作り直す」を選んでください。\n\n"
-                        + "\n".join(bad))
-            first = infos[0]["v"]
-            for i in infos[1:]:
-                v = i["v"]
-                if (v["w"], v["h"], v["fps_str"]) != (first["w"], first["h"], first["fps_str"]):
-                    return ("画面サイズかフレームレートが違う動画が混ざっています。\n"
-                            "つなげるには「確実：映像も作り直す」を選んでください。\n\n"
-                            f"{Path(i['path']).name}: {v['w']}x{v['h']} {v['fps']:.3f}fps")
         out = Path(self.out_edit.text()).expanduser()
         if not out.is_dir():
             return "保存先フォルダがありません。"
@@ -577,6 +599,18 @@ class MainWindow(QWidget):
         if err:
             QMessageBox.warning(self, APP_NAME, err)
             return
+
+        problem = copy_problem(infos)
+        if mode == "auto":
+            mode = "encode" if problem else "copy"
+        elif mode == "copy" and problem:
+            r = QMessageBox.question(
+                self, APP_NAME,
+                problem + "\n\nこのままでは速いモードで作れません。\n"
+                "「確実」モード（映像を作り直す）で作りますか？")
+            if r != QMessageBox.Yes:
+                return
+            mode = "encode"
 
         name = "".join(c for c in self.name_edit.text().strip() if c.isalnum() or c in "_-") or "MY_BLURAY"
         out_dir = Path(self.out_edit.text()).expanduser()
@@ -613,6 +647,13 @@ class MainWindow(QWidget):
         self.log.clear()
         self.say(f"■ {APP_NAME} {VERSION}　{len(infos)}本 → {self.target}")
         self.say(f"  作業フォルダ: {self.work_dir}")
+        if mode == "copy":
+            self.say("  映像：そのまま使います（速い）")
+        else:
+            f = infos[0]["v"]
+            self.say(f"  映像：1920x1080・{f['fps']:.3f}fps に作り直します（確実）")
+            if problem:
+                self.say("  理由：" + problem.splitlines()[0])
         self.set_running(True)
         self.next_step()
 
