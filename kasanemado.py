@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "かさね窓"
 APP_ID = "KasaneMado"
-VERSION = "0.2.1"
+VERSION = "0.2.3"
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
 BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
@@ -93,6 +93,9 @@ def fmt_size(n):
 TS_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "kasanemado" / "tsmuxer"
 TS_NAMES = ("tsMuxeR", "tsmuxer", "tsMuxer")
 TS_PAGE = "https://github.com/justdan96/tsMuxer/releases"
+SHUTDOWN_CMD = ["systemctl", "poweroff"]
+SHUTDOWN_WAIT = 60   # シャットダウン前に待つ秒数（この間なら取り消せる）
+LOG_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kasanemado"
 
 
 def find_tsmuxer():
@@ -189,6 +192,51 @@ def install_tsmuxer(src):
         return None, ("取り出しましたが、動きませんでした。\n"
                       "Windows版やMac版のzipではないか確かめてください。")
     return str(dst), ver
+
+
+class ShutdownDialog(QDialog):
+    """作業が終わったあと、数えてからシャットダウンする画面（取り消しできる）。"""
+
+    def __init__(self, parent, result_text):
+        super().__init__(parent)
+        self.setWindowTitle("まもなくシャットダウンします")
+        self.setModal(False)
+        self.left = SHUTDOWN_WAIT
+        lay = QVBoxLayout(self)
+        r = QLabel(result_text)
+        r.setWordWrap(True)
+        lay.addWidget(r)
+        self.label = QLabel()
+        f = self.label.font()
+        f.setPointSize(f.pointSize() + 4)
+        self.label.setFont(f)
+        lay.addWidget(self.label)
+        b = QPushButton("シャットダウンをやめる")
+        b.setMinimumHeight(40)
+        b.clicked.connect(self.stop)
+        lay.addWidget(b)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1000)
+        self.update_label()
+
+    def update_label(self):
+        self.label.setText(f"あと {self.left} 秒でパソコンの電源を切ります。")
+
+    def tick(self):
+        self.left -= 1
+        if self.left <= 0:
+            self.timer.stop()
+            self.label.setText("電源を切っています…")
+            if not QProcess.startDetached(SHUTDOWN_CMD[0], SHUTDOWN_CMD[1:]):
+                self.label.setText("シャットダウンできませんでした。手で電源を切ってください。")
+            return
+        self.update_label()
+
+    def stop(self):
+        self.timer.stop()
+        self.parent().say("■ シャットダウンをやめました。")
+        self.close()
 
 
 class TsSetupDialog(QDialog):
@@ -313,6 +361,27 @@ def can_copy_video(info):
     return True
 
 
+def detect_vaapi():
+    """GPU（VAAPI）でH.264を作れるか試し、使える装置の場所を返す。使えなければ空文字。
+    GeForceとRadeonが両方ある場合などに備えて、装置を順番に試す。"""
+    if not shutil.which("ffmpeg"):
+        return ""
+    for dev in sorted(Path("/dev/dri").glob("renderD*")) if Path("/dev/dri").is_dir() else []:
+        try:
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-init_hw_device", f"vaapi=va:{dev}",
+                 "-filter_hw_device", "va", "-f", "lavfi",
+                 "-i", "testsrc2=s=1920x1080:r=30", "-t", "0.5",
+                 "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi",
+                 "-profile:v", "high", "-f", "null", "-"],
+                capture_output=True, text=True, timeout=30)
+        except Exception:
+            continue
+        if r.returncode == 0:
+            return str(dev)
+    return ""
+
+
 def copy_problem(infos):
     """映像をそのまま使えない理由を返す。使えるなら空文字。"""
     bad = [Path(i["path"]).name for i in infos if not can_copy_video(i)]
@@ -414,12 +483,23 @@ class MainWindow(QWidget):
 
         self.chapters = QCheckBox("動画のつなぎ目にチャプターを入れる")
         self.chapters.setChecked(True)
+        self.use_gpu_box = QCheckBox("作り直しにGPUを使って速くする（使えないときは自動でCPU）")
+        self.use_gpu_box.setChecked(self.settings.value("use_gpu", "true") == "true")
         self.keep_work = QCheckBox("途中のファイルを残す（調べ物用）")
         crow = QHBoxLayout()
         crow.addWidget(self.chapters)
         crow.addWidget(self.keep_work)
+        crow2 = QHBoxLayout()
+        crow2.addWidget(self.use_gpu_box)
+        crow2.addStretch()
+        self.shutdown_box = QCheckBox("終わったらパソコンの電源を切る（寝ている間に作るとき）")
+        crow3 = QHBoxLayout()
+        crow3.addWidget(self.shutdown_box)
+        crow3.addStretch()
         crow.addStretch()
         fl.addRow("", crow)
+        fl.addRow("", crow2)
+        fl.addRow("", crow3)
 
         trow = QHBoxLayout()
         saved = self.settings.value("tsmuxer", "") or ""
@@ -639,6 +719,12 @@ class MainWindow(QWidget):
         self.mode_run = mode
         self.total_dur = sum(i["duration"] for i in infos) or 1.0
         self.done_dur = 0.0
+        self.settings.setValue("use_gpu", "true" if self.use_gpu_box.isChecked() else "false")
+        self.gpu_dev = ""
+        if mode == "encode" and self.use_gpu_box.isChecked():
+            self.status.setText("GPUが使えるか調べています…")
+            QApplication.processEvents()
+            self.gpu_dev = detect_vaapi()
         self.converted = []
         self.cancelled = False
         self.step_index = 0
@@ -654,6 +740,11 @@ class MainWindow(QWidget):
             self.say(f"  映像：1920x1080・{f['fps']:.3f}fps に作り直します（確実）")
             if problem:
                 self.say("  理由：" + problem.splitlines()[0])
+            if self.gpu_dev:
+                self.say(f"  作り直しはGPUで行います（{self.gpu_dev}）")
+            else:
+                self.say("  作り直しはCPUで行います" +
+                         ("（GPUは使えませんでした）" if self.use_gpu_box.isChecked() else ""))
         self.set_running(True)
         self.next_step()
 
@@ -661,6 +752,42 @@ class MainWindow(QWidget):
         self.run_btn.setEnabled(not on)
         self.stop_btn.setEnabled(on)
         self.tree.setEnabled(not on)
+        self.keep_awake(on)
+
+    def keep_awake(self, on):
+        """作っている間はスリープしないようにする（systemd-inhibit）。"""
+        if on:
+            if shutil.which("systemd-inhibit") and not getattr(self, "inhibit", None):
+                self.inhibit = QProcess(self)
+                self.inhibit.start("systemd-inhibit", [
+                    "--what=idle:sleep", f"--who={APP_NAME}",
+                    "--why=Blu-rayを作っています", "--mode=block", "sleep", "infinity"])
+        else:
+            inh = getattr(self, "inhibit", None)
+            if inh:
+                inh.kill()
+                inh.waitForFinished(2000)
+                self.inhibit = None
+
+    def save_log(self):
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            p = LOG_DIR / "last-log.txt"
+            p.write_text(self.log.toPlainText(), encoding="utf-8")
+            return p
+        except Exception:
+            return None
+
+    def maybe_shutdown(self, text):
+        """電源を切る設定なら、数えてから切る。切るならTrue。"""
+        if not self.shutdown_box.isChecked():
+            return False
+        p = self.save_log()
+        if p:
+            self.say(f"  ログを保存しました: {p}")
+        self.shutdown_dlg = ShutdownDialog(self, text)
+        self.shutdown_dlg.show()
+        return True
 
     def next_step(self):
         if self.cancelled:
@@ -684,7 +811,10 @@ class MainWindow(QWidget):
         self.status.setText(f"変換中 {idx + 1}/{n}: {Path(src).name}")
         self.say(f"\n▶ [{idx + 1}/{n}] {Path(src).name}")
 
-        args = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-i", src]
+        args = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1"]
+        if self.mode_run != "copy" and self.gpu_dev:
+            args += ["-init_hw_device", f"vaapi=va:{self.gpu_dev}", "-filter_hw_device", "va"]
+        args += ["-i", src]
         has_audio = info["a"] is not None
         if not has_audio:
             args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
@@ -697,16 +827,24 @@ class MainWindow(QWidget):
             first = self.infos_run[0]["v"]
             fps = first["fps_str"]
             g = max(1, round(first["fps"])) if first["fps"] else 24
-            args += [
-                "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,"
-                       "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p",
-                "-r", fps,
-                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-profile:v", "high", "-level:v", "4.1",
-                "-x264-params", f"bluray-compat=1:vbv-maxrate=35000:vbv-bufsize=30000:"
-                                f"keyint={g}:min-keyint=1:bframes=3:b-pyramid=strict:"
-                                f"slices=4:aud=1:nal-hrd=vbr",
-            ]
+            vf = ("scale=1920:1080:force_original_aspect_ratio=decrease,"
+                  "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=" + fps)
+            if self.gpu_dev:
+                args += [
+                    "-vf", vf + ",format=nv12,hwupload",
+                    "-c:v", "h264_vaapi", "-profile:v", "high", "-level", "41",
+                    "-rc_mode", "VBR", "-b:v", "20M", "-maxrate", "35M", "-bufsize", "30M",
+                    "-g", str(g), "-aud", "1",
+                ]
+            else:
+                args += [
+                    "-vf", vf + ",format=yuv420p",
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                    "-profile:v", "high", "-level:v", "4.1",
+                    "-x264-params", f"bluray-compat=1:vbv-maxrate=35000:vbv-bufsize=30000:"
+                                    f"keyint={g}:min-keyint=1:bframes=3:b-pyramid=strict:"
+                                    f"slices=4:aud=1:nal-hrd=vbr",
+                ]
 
         # つなぎ目で困らないよう、全部の動画のチャンネル数をそろえる（最低2ch・最大5.1ch）
         ch = max([2] + [min(i["a"]["ch"] or 2, 6) for i in self.infos_run if i["a"]])
@@ -731,6 +869,15 @@ class MainWindow(QWidget):
 
     def on_ffmpeg_done(self, ok):
         if not ok:
+            if self.mode_run != "copy" and self.gpu_dev:
+                # GPUでうまくいかなかったら、最初からCPUでやり直す（つなぎ目をそろえるため）
+                self.say("\n⚠ GPUでの作り直しがうまくいきませんでした。最初からCPUでやり直します。")
+                self.gpu_dev = ""
+                self.converted = []
+                self.done_dur = 0.0
+                self.step_index = 0
+                self.bar.setValue(0)
+                return self.next_step()
             return self.fail("ffmpegの変換に失敗しました。下のログを見てください。")
         info = probe(self.cur_dst)
         dur = info["duration"] if info else self.cur_dur
@@ -833,6 +980,8 @@ class MainWindow(QWidget):
         self.status.setText("失敗しました。")
         self.set_running(False)
         self.say(f"  作業フォルダは残しています: {self.work_dir}")
+        if self.maybe_shutdown("✗ 作成に失敗しました。\n" + msg + "\n（ログは ~/.cache/kasanemado/last-log.txt に残します）"):
+            return
         QMessageBox.critical(self, APP_NAME, msg)
 
     def cleanup(self, force=False):
@@ -855,6 +1004,8 @@ class MainWindow(QWidget):
         self.status.setText(f"完成：{self.target.name}（{fmt_size(size)}）")
         self.cleanup()
         self.set_running(False)
+        if self.maybe_shutdown(f"✓ 完成しました！\n{self.target}\n{fmt_size(size)}　{disc}"):
+            return
         QMessageBox.information(self, APP_NAME, f"完成しました！\n{self.target}\n\n{fmt_size(size)}　{disc}")
 
     def closeEvent(self, e):

@@ -18,7 +18,9 @@
   - **おまかせ**（おすすめ）：そろっていれば速く、混ざっていれば自動で作り直す
   - **速い**：映像はそのまま（H.264で、全部同じ画面サイズ・フレームレートのとき）
   - **確実**：1920×1080のBlu-ray向けH.264に作り直す（時間がかかります）
+- 作り直しに **GPU（VAAPI）** を使って速くできる（使えないときは自動でCPU）
 - 出力は **BDMVフォルダ** か **ISOファイル**
+- 作っている間は **スリープしない**。**終わったら電源を切る** こともできる（寝ている間に作るとき）
 - 完成後に大きさを表示し、**BD-R 25GB / 50GB に入るか** を教えます
 - **tsMuxeRの準備を案内**（ダウンロードしたzipを選ぶだけで使えるようになります）
 
@@ -32,16 +34,17 @@
 
 - Ubuntu 24.04 LTS（ほかのUbuntu系でも動くと思います）
 - Python 3、PySide6、ffmpeg
+- （GPUで作り直す場合）AMDやIntelのGPUと、VAAPIのドライバ（AMDなら `mesa-va-drivers`）
 - tsMuxeR（Linux版。別に入手します。下を見てください）
 
 ## インストール
 
-[Releases](../../releases) から `kasanemado_0.2.1_all.deb` をダウンロードして、ダブルクリックで入れてください。
+[Releases](../../releases) から `kasanemado_0.2.3_all.deb` をダウンロードして、ダブルクリックで入れてください。
 
 端末からなら：
 
 ```bash
-sudo apt install ./kasanemado_0.2.1_all.deb
+sudo apt install ./kasanemado_0.2.3_all.deb
 ```
 
 PySide6が入らない場合は、次も実行してください。
