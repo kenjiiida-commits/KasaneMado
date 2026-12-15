@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "かさね窓"
 APP_ID = "KasaneMado"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
 BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
@@ -264,6 +264,363 @@ class ShutdownDialog(QDialog):
         self.timer.stop()
         self.parent().say("■ シャットダウンをやめました。")
         self.close()
+
+
+PROFILE_JA = {
+    "BD-RE": "BD-RE（書き換え型Blu-ray）", "BD-R sequential recording": "BD-R（1回だけ書けるBlu-ray）",
+    "BD-R random recording": "BD-R（ランダム記録）", "BD-ROM": "BD-ROM（市販のBlu-ray）",
+    "DVD+RW": "DVD+RW", "DVD-RW sequential recording": "DVD-RW", "DVD-RW restricted overwrite": "DVD-RW",
+    "DVD+R": "DVD+R", "DVD+R/DL": "DVD+R 2層", "DVD-R sequential recording": "DVD-R",
+    "DVD-R/DL sequential recording": "DVD-R 2層", "DVD-RAM": "DVD-RAM", "DVD-ROM": "DVD-ROM",
+    "CD-R": "CD-R", "CD-RW": "CD-RW", "CD-ROM": "CD-ROM",
+}
+
+
+def parse_xorriso(out):
+    """xorrisoの出力から、必要なところを拾い出す。"""
+    d = {"vendor": "", "product": "", "revision": "", "profiles": [], "current_profile": "",
+         "write_speeds": [], "read_speed": "", "media": "", "status": "", "summary": "",
+         "space": 0, "format_status": "", "formats": [], "regions": []}
+    for line in out.splitlines():
+        m = re.match(r"Drive type\s*:\s*vendor '(.*?)' product '(.*?)' revision '(.*?)'", line)
+        if m:
+            d["vendor"], d["product"], d["revision"] = (x.strip() for x in m.groups())
+        m = re.match(r"Profile\s*:\s*0x[0-9A-Fa-f]+ \((.*?)\)(.*)", line)
+        if m:
+            name = m.group(1).strip()
+            if name not in d["profiles"]:
+                d["profiles"].append(name)
+            if "current" in m.group(2):
+                d["current_profile"] = name
+        m = re.match(r"Write speed\s*:.*?([\d.]+)x([BD]?)", line)
+        if m and m.group(1) + "x" not in d["write_speeds"]:
+            d["write_speeds"].append(m.group(1) + "x")
+        m = re.match(r"Read speed\s*:.*?([\d.]+)x", line)
+        if m:
+            d["read_speed"] = m.group(1) + "x"
+        if line.startswith("Media current:"):
+            d["media"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Media status :"):
+            d["status"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Media summary:"):
+            d["summary"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Media space  :"):
+            m = re.search(r"(\d+)s", line)
+            if m:
+                d["space"] = int(m.group(1)) * 2048
+        elif line.startswith("Format status:"):
+            d["format_status"] = line.split(":", 1)[1].strip()
+        m = re.match(r"Media region\s*:\s*(\d+)\s*,\s*(\d+)\s*,\s*(.*)", line)
+        if m:
+            d["regions"].append((int(m.group(1)), int(m.group(2)), m.group(3).strip()))
+    return d
+
+
+def status_ja(status):
+    if not status:
+        return ""
+    t = []
+    if "blank" in status:
+        t.append("空")
+    if "written" in status:
+        t.append("書き込み済み")
+    if "appendable" in status:
+        t.append("追記できる")
+    if "closed" in status:
+        t.append("閉じている（追記できない）")
+    if "not present" in status:
+        t.append("ディスクが入っていません")
+    return "・".join(t) or status
+
+
+class DriveToolDialog(QDialog):
+    """ドライブとディスクの道具：調べる・確かめる・消す・初期化する。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("ドライブとディスクの道具 － かさね窓")
+        self.resize(760, 680)
+        self.proc = None
+        self.out = ""
+        lay = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("ドライブ"))
+        self.dev = QComboBox()
+        self.dev.setMinimumWidth(140)
+        top.addWidget(self.dev)
+        rb = QPushButton("探し直す")
+        rb.clicked.connect(self.refresh)
+        top.addWidget(rb)
+        top.addStretch()
+        lay.addLayout(top)
+
+        self.buttons = []
+
+        def group(title, items):
+            box = QGroupBox(title)
+            h = QHBoxLayout(box)
+            for text, tip, fn in items:
+                b = QPushButton(text)
+                b.setToolTip(tip)
+                b.clicked.connect(fn)
+                h.addWidget(b)
+                self.buttons.append(b)
+            lay.addWidget(box)
+
+        group("ドライブ", [
+            ("ドライブの情報", "メーカー・型番・ファームウェア・使えるディスク・書き込み速度", self.drive_info),
+            ("トレイを開く", "ディスクを取り出します", lambda: self.run_simple("eject", ["{dev}"], "トレイを開きました")),
+            ("トレイを閉じる", "トレイを閉じます（閉じられないドライブもあります）",
+             lambda: self.run_simple("eject", ["-t", "{dev}"], "トレイを閉じました")),
+        ])
+        group("ディスク", [
+            ("ディスクの状態", "種類・空か書き込み済みか・使っている量・空き・フォーマットの状態", self.disc_info),
+            ("読み取りテスト", "ディスク全体を読んで、読めないところがないか確かめます（時間がかかります）",
+             self.read_test),
+        ])
+        group("BD-RE・DVD-RWなど書き換え型（中身はすべて消えます）", [
+            ("すばやく消す", "数秒〜数分で、空のディスクとして使えるようにします", self.quick_erase),
+            ("初期化（標準）", "フォーマットし直します。傷んだところを避ける予備領域つき（BD-REで1時間前後かかることがあります）",
+             lambda: self.format_disc("full")),
+            ("初期化（容量優先）", "予備領域なしでフォーマットします。書ける量が少し増え、書き込みも速くなります",
+             lambda: self.format_disc("without_spare")),
+        ])
+
+        self.summary = QLabel("ドライブを選んで、ボタンを押してください。")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        self.summary.setMinimumHeight(110)
+        self.summary.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.summary.setStyleSheet("QLabel{background:palette(base);border:1px solid palette(mid);padding:8px;}")
+        lay.addWidget(self.summary)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        lay.addWidget(self.bar)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("くわしい出力（xorriso）"))
+        row.addStretch()
+        self.stop_btn = QPushButton("止める")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop)
+        row.addWidget(self.stop_btn)
+        lay.addLayout(row)
+        self.raw = QPlainTextEdit()
+        self.raw.setReadOnly(True)
+        self.raw.setMaximumBlockCount(5000)
+        lay.addWidget(self.raw, 1)
+        self.refresh()
+
+    # ---------------------------------------- 共通
+    def refresh(self):
+        cur = self.dev.currentText()
+        self.dev.clear()
+        drives = list_drives()
+        self.dev.addItems(drives)
+        if cur in drives:
+            self.dev.setCurrentText(cur)
+        if not drives:
+            self.summary.setText("<b>光学ドライブが見つかりません。</b><br>USBのドライブなら、つないでから「探し直す」を押してください。")
+
+    def device(self):
+        d = self.dev.currentText()
+        if not d:
+            QMessageBox.warning(self, APP_NAME, "ドライブが見つかりません。")
+        elif not shutil.which("xorriso"):
+            QMessageBox.warning(self, APP_NAME, "xorriso が入っていません。\n端末で  sudo apt install xorriso  を実行してください。")
+            return ""
+        return d
+
+    def busy(self, on, text=""):
+        for b in self.buttons:
+            b.setEnabled(not on)
+        self.stop_btn.setEnabled(on)
+        if on:
+            self.summary.setText(text)
+            self.bar.setRange(0, 0)
+
+    def run(self, program, args, on_done, progress=None, busy_text="調べています…"):
+        self.out = ""
+        self.raw.clear()
+        self.raw.appendPlainText("$ " + program + " " + " ".join(args))
+        self.busy(True, busy_text)
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.MergedChannels)
+
+        def read():
+            txt = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+            self.out += txt
+            for line in txt.splitlines():
+                if progress:
+                    pct = progress(line)
+                    if pct is not None:
+                        self.bar.setRange(0, 100)
+                        self.bar.setValue(int(pct))
+                if line.strip():
+                    self.raw.appendPlainText(line)
+
+        def done(code, status):
+            self.busy(False)
+            self.bar.setRange(0, 100)
+            self.bar.setValue(100 if code == 0 else 0)
+            on_done(code == 0 and status == QProcess.NormalExit, self.out)
+
+        self.proc.readyReadStandardOutput.connect(read)
+        self.proc.finished.connect(done)
+        self.proc.errorOccurred.connect(
+            lambda e: e == QProcess.FailedToStart and (self.busy(False),
+                                                     self.summary.setText(f"{program} を起動できませんでした。")))
+        self.proc.start(program, args)
+
+    def stop(self):
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            self.proc.kill()
+            self.summary.setText("止めました。")
+
+    def run_simple(self, program, args, ok_text):
+        d = self.device()
+        if not d:
+            return
+        args = [a.replace("{dev}", d) for a in args]
+        self.run(program, args, lambda ok, out: self.summary.setText(
+            ok_text if ok else "うまくいきませんでした。くわしい出力を見てください。"), busy_text="動かしています…")
+
+    # ---------------------------------------- ドライブの情報
+    def drive_info(self):
+        d = self.device()
+        if d:
+            self.run("xorriso", ["-outdev", d, "-list_profiles", "all", "-list_speeds"], self.show_drive)
+
+    def show_drive(self, ok, out):
+        p = parse_xorriso(out)
+        if not p["vendor"] and not p["profiles"]:
+            self.summary.setText("<b>ドライブの情報を読めませんでした。</b> くわしい出力を見てください。")
+            return
+        names = [PROFILE_JA.get(x, x) for x in p["profiles"]]
+        writable = [PROFILE_JA.get(x, x) for x in p["profiles"] if "ROM" not in x]
+        bd_write = any(x.startswith("BD-R") for x in p["profiles"])
+        html = (f"<b>{p['vendor']} {p['product']}</b>　ファームウェア {p['revision']}<br>"
+                f"Blu-rayへの書き込み：<b>{'できます' if bd_write else 'できません'}</b><br>"
+                f"書けるディスク：{'、'.join(writable) or '（不明）'}<br>"
+                f"読めるディスク：{'、'.join(names) or '（不明）'}<br>")
+        if p["write_speeds"]:
+            html += f"今のディスクでの書き込み速度：{'・'.join(p['write_speeds'])}<br>"
+        elif p["media"] and "not present" not in p["status"]:
+            html += "書き込み速度：このディスクでは取得できませんでした<br>"
+        else:
+            html += "書き込み速度：ディスクを入れると表示されます<br>"
+        self.summary.setText(html)
+
+    # ---------------------------------------- ディスクの状態
+    def disc_info(self):
+        d = self.device()
+        if d:
+            self.run("xorriso", ["-outdev", d, "-toc", "-tell_media_space", "-list_formats"], self.show_disc)
+
+    def show_disc(self, ok, out):
+        p = parse_xorriso(out)
+        if not p["media"] or "not present" in p["status"] or p["media"] in ("none", "is not present"):
+            self.summary.setText("<b>ディスクが入っていません。</b>")
+            return
+        kind = PROFILE_JA.get(p["media"], p["media"])
+        html = f"<b>{kind}</b>　状態：<b>{status_ja(p['status'])}</b><br>"
+        m = re.search(r"(\d+) sessions?, (\d+) data blocks,\s*([\d.]+\w?) data,\s*([\d.]+\w?) free", p["summary"])
+        if m:
+            def unit(x):
+                return re.sub(r"([\d.]+)([kmg]?)$", lambda q: q.group(1) + " " + {"k": "KB", "m": "MB", "g": "GB", "": "B"}[q.group(2)], x)
+            html += f"セッション数 {m.group(1)}　使っている量 {unit(m.group(3))}　空き {unit(m.group(4))}<br>"
+        if p["space"]:
+            html += f"これから書ける量：<b>{fmt_size(p['space'])}</b><br>"
+        if p["format_status"]:
+            f = p["format_status"]
+            fj = ("フォーマット済み" if f.startswith("formatted") else
+                  "未フォーマット（書く前に自動でフォーマットされます）" if f.startswith("unformatted") else f)
+            html += f"フォーマット：{fj}<br>"
+        if "RE" in p["media"] or "RW" in p["media"]:
+            html += "<small>書き換え型なので、「すばやく消す」「初期化」が使えます。</small>"
+        elif "BD-R" in p["media"] and "blank" not in p["status"]:
+            html += "<small>BD-Rは1回しか書けません。このディスクにはもう書けません。</small>"
+        self.summary.setText(html)
+
+    # ---------------------------------------- 読み取りテスト
+    def read_test(self):
+        d = self.device()
+        if not d:
+            return
+        r = QMessageBox.question(self, APP_NAME, "ディスク全体を読んで確かめます。\n"
+                                 "書き込み済みの量によっては、数十分〜1時間以上かかります。始めますか？")
+        if r != QMessageBox.Yes:
+            return
+
+        def prog(line):
+            m = re.search(r"(\d+) of\s+(\d+) blocks read", line)
+            return int(m.group(1)) * 100 / int(m.group(2)) if m and int(m.group(2)) else None
+
+        self.run("xorriso", ["-indev", d, "-check_media", "--"], self.show_read_test, prog,
+                 "ディスクを読んでいます…（途中で「止める」を押せます）")
+
+    def show_read_test(self, ok, out):
+        p = parse_xorriso(out)
+        if not p["regions"]:
+            self.summary.setText("<b>読み取りテストができませんでした。</b>ディスクが空か、読めないディスクかもしれません。")
+            return
+        good = sum(sz for _, sz, q in p["regions"] if q.startswith("+"))
+        bad = [(lba, sz, q) for lba, sz, q in p["regions"] if q.startswith("-")]
+        total = sum(sz for _, sz, _ in p["regions"])
+        if not bad:
+            self.summary.setText(f"<b style='color:#1a7f37'>✓ 全部読めました。</b><br>"
+                                 f"読んだ量 {fmt_size(total * 2048)}。読めないところはありません。")
+        else:
+            badsz = sum(sz for _, sz, _ in bad)
+            self.summary.setText(f"<b style='color:#c0392b'>✗ 読めない・読みにくいところがあります。</b><br>"
+                                 f"読んだ量 {fmt_size(total * 2048)}のうち、{fmt_size(badsz * 2048)}（{len(bad)}か所）。<br>"
+                                 "大事なものなら、別のディスクにも保存しておくと安心です。")
+
+    # ---------------------------------------- 消す・初期化
+    def confirm_erase(self, what):
+        r = QMessageBox.warning(self, APP_NAME,
+                                f"{what}\n\nディスクの中身はすべて消え、元に戻せません。\n本当によろしいですか？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return r == QMessageBox.Yes
+
+    @staticmethod
+    def pct_progress(line):
+        m = re.search(r"([\d.]+)\s*%\s*done", line)
+        return float(m.group(1)) if m else None
+
+    def quick_erase(self):
+        d = self.device()
+        if d and self.confirm_erase("ディスクをすばやく消します。"):
+            self.run("xorriso", ["-outdev", d, "-blank", "as_needed"], self.after_erase,
+                     self.pct_progress, "消しています…")
+
+    def format_disc(self, how):
+        d = self.device()
+        label = "初期化（標準）" if how == "full" else "初期化（容量優先）"
+        if d and self.confirm_erase(f"ディスクを{label}します。BD-REでは1時間前後かかることがあります。"):
+            self.run("xorriso", ["-outdev", d, "-format", how], self.after_erase,
+                     self.pct_progress, f"{label}しています…（途中で止めないでください）")
+
+    def after_erase(self, ok, out):
+        if ok:
+            self.summary.setText("<b style='color:#1a7f37'>✓ 終わりました。</b> 空のディスクとして使えます。")
+        elif "Unsuitable media" in out or "not applicable" in out.lower() or "does not apply" in out:
+            self.summary.setText("<b>このディスクは消したり初期化したりできません。</b><br>"
+                                 "BD-R・DVD-Rなど1回だけ書けるディスクや、市販のディスクは対象外です。")
+        else:
+            self.summary.setText("<b style='color:#c0392b'>うまくいきませんでした。</b> くわしい出力を見てください。")
+
+    def closeEvent(self, e):
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            r = QMessageBox.question(self, APP_NAME, "まだ動いています。止めて閉じますか？\n"
+                                     "（初期化の途中で止めると、もう一度初期化が必要になります）")
+            if r != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.proc.kill()
+            self.proc.waitForFinished(3000)
+        e.accept()
 
 
 class TsSetupDialog(QDialog):
@@ -552,6 +909,10 @@ class MainWindow(QWidget):
         self.media_label = QLabel("")
         drow.addWidget(self.drive_box)
         drow.addWidget(db)
+        tb2 = QPushButton("ドライブとディスクの道具…")
+        tb2.clicked.connect(self.open_drive_tool)
+        self.drive_tool_btn = tb2
+        drow.addWidget(tb2)
         drow.addWidget(self.media_label, 1)
         fl.addRow("書き込むドライブ", drow)
         brow = QHBoxLayout()
@@ -738,6 +1099,13 @@ class MainWindow(QWidget):
         if d:
             self.out_edit.setText(d)
 
+    def open_drive_tool(self):
+        dlg = DriveToolDialog(self)
+        if self.drive_box.currentText():
+            dlg.dev.setCurrentText(self.drive_box.currentText())
+        dlg.exec()
+        self.refresh_drives()
+
     def refresh_drives(self):
         cur = self.drive_box.currentText()
         self.drive_box.clear()
@@ -916,6 +1284,7 @@ class MainWindow(QWidget):
     def set_running(self, on):
         self.run_btn.setEnabled(not on)
         self.burn_btn.setEnabled(not on)
+        self.drive_tool_btn.setEnabled(not on)
         self.stop_btn.setEnabled(on)
         self.tree.setEnabled(not on)
         self.keep_awake(on)
@@ -1308,6 +1677,10 @@ class MainWindow(QWidget):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_ID)
+    if "--drive" in sys.argv[1:]:
+        dlg = DriveToolDialog()
+        dlg.show()
+        sys.exit(app.exec())
     w = MainWindow()
     w.show()
     if len(sys.argv) > 1:
