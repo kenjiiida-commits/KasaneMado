@@ -1,0 +1,15 @@
+Package: kasanemado
+Version: 0.2.0
+Section: video
+Priority: optional
+Architecture: all
+Depends: python3, ffmpeg
+Recommends: python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, xdg-user-dirs
+Maintainer: Kenji Iida <kenjiiida2210@gmail.com>
+Homepage: https://github.com/kenjiiida-commits
+Description: Combine MP4 videos into a Blu-ray (BDMV) folder or ISO
+ KasaneMado is a simple GUI front-end for Ubuntu. It converts the audio
+ of several videos to AC3 with ffmpeg and builds a Blu-ray (BDMV) folder
+ or ISO image with tsMuxeR. Videos are joined in order with chapters.
+ No disc menus. tsMuxeR must be installed separately.
+ Part of the "Mado" series. MIT License.

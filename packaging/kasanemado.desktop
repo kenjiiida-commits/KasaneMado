@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=かさね窓
+Name[en]=KasaneMado
+Comment=複数の動画をBlu-ray（BDMV）にまとめる
+Comment[en]=Combine videos into a Blu-ray (BDMV) folder or ISO
+Exec=kasanemado %F
+Icon=kasanemado
+Terminal=false
+Categories=AudioVideo;Video;
+MimeType=video/mp4;video/x-matroska;video/quicktime;video/mp2t;

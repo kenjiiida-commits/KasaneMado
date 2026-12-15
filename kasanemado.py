@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+かさね窓（KasaneMado）
+複数のMP4などの動画を、ffmpegで音声をAC3に変換し、
+tsMuxeRでBlu-ray（BDMV）フォルダまたはISOにまとめるフロントエンド。
+メニューは作りません（再生すると本編から始まります）。
+
+License: MIT
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import stat
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QProcess, QSettings, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+    QTreeWidget, QTreeWidgetItem, QFileDialog, QLabel, QLineEdit,
+    QComboBox, QCheckBox, QPlainTextEdit, QProgressBar, QMessageBox,
+    QGroupBox, QFormLayout, QAbstractItemView, QDialog, QListWidget,
+    QListWidgetItem, QDialogButtonBox,
+)
+
+APP_NAME = "かさね窓"
+APP_ID = "KasaneMado"
+VERSION = "0.2.0"
+
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
+BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
+BD50_LIMIT = 46.6 * 1024**3
+
+
+# ---------------------------------------------------------------- 調べる道具
+def probe(path):
+    """ffprobeで動画の情報を調べる。失敗したらNone。"""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-print_format", "json",
+             "-show_streams", "-show_format", str(path)],
+            capture_output=True, text=True, timeout=60)
+        data = json.loads(out.stdout)
+    except Exception:
+        return None
+    info = {"path": str(path), "duration": 0.0, "v": None, "a": None}
+    try:
+        info["duration"] = float(data.get("format", {}).get("duration", 0) or 0)
+    except ValueError:
+        pass
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video" and info["v"] is None:
+            if s.get("disposition", {}).get("attached_pic"):
+                continue  # カバー画像は飛ばす
+            num, den = (s.get("r_frame_rate", "0/1") + "/1").split("/")[:2]
+            fps = float(num) / float(den) if float(den) else 0.0
+            info["v"] = {
+                "codec": s.get("codec_name", "?"),
+                "w": s.get("width", 0), "h": s.get("height", 0),
+                "fps": fps, "fps_str": s.get("r_frame_rate", "0/1"),
+                "profile": s.get("profile", ""),
+                "level": s.get("level", 0),
+                "pix_fmt": s.get("pix_fmt", ""),
+            }
+        elif s.get("codec_type") == "audio" and info["a"] is None:
+            info["a"] = {
+                "codec": s.get("codec_name", "?"),
+                "ch": s.get("channels", 2),
+                "rate": s.get("sample_rate", "?"),
+            }
+    return info
+
+
+def fmt_time(sec):
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int(sec % 3600 // 60)
+    s = sec % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def fmt_size(n):
+    return f"{n / 1024**3:.2f} GB"
+
+
+TS_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "kasanemado" / "tsmuxer"
+TS_NAMES = ("tsMuxeR", "tsmuxer", "tsMuxer")
+TS_PAGE = "https://github.com/justdan96/tsMuxer/releases"
+
+
+def find_tsmuxer():
+    for name in TS_NAMES:
+        p = shutil.which(name)
+        if p:
+            return p
+    for d in (TS_HOME, Path.home() / "bin", Path("/opt/tsMuxeR")):
+        for name in TS_NAMES:
+            p = d / name
+            if p.is_file():
+                return str(p)
+    return ""
+
+
+def test_tsmuxer(path):
+    """tsMuxeRを引数なしで動かして、版を調べる。動かなければNone。"""
+    try:
+        r = subprocess.run([str(path)], capture_output=True, text=True, timeout=15)
+    except Exception:
+        return None
+    for line in (r.stdout + r.stderr).splitlines():
+        if "tsMuxeR version" in line or "tsMuxer version" in line:
+            return line.strip()
+    return None
+
+
+def download_dirs():
+    dirs = []
+    try:
+        d = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True,
+                           text=True, timeout=5).stdout.strip()
+        if d:
+            dirs.append(Path(d))
+    except Exception:
+        pass
+    for name in ("Downloads", "ダウンロード"):
+        dirs.append(Path.home() / name)
+    seen, out = set(), []
+    for d in dirs:
+        if d.is_dir() and d.resolve() not in seen:
+            seen.add(d.resolve())
+            out.append(d)
+    return out
+
+
+def find_downloaded():
+    """ダウンロードフォルダからtsMuxeRらしいファイルを探す（新しい順）。"""
+    found = []
+    for d in download_dirs():
+        for f in d.iterdir():
+            n = f.name.lower()
+            if f.is_file() and "tsmuxer" in n and not n.endswith(".appimage") and (
+                    n.endswith((".zip", ".tar.gz", ".tgz", ".tar.xz")) or f.name in TS_NAMES):
+                found.append(f)
+    return sorted(found, key=lambda f: f.stat().st_mtime, reverse=True)
+
+
+def install_tsmuxer(src):
+    """zip・tar・本体ファイルからtsMuxeRを取り出して TS_HOME に置く。
+    戻り値: (置いた場所 or None, 説明)"""
+    src = Path(src)
+    TS_HOME.mkdir(parents=True, exist_ok=True)
+    dst = TS_HOME / "tsMuxeR"
+    n = src.name.lower()
+    try:
+        if n.endswith(".zip"):
+            with zipfile.ZipFile(src) as z:
+                members = [m for m in z.namelist() if Path(m).name in TS_NAMES]
+                if not members:
+                    return None, "このzipの中にtsMuxeR本体が見つかりませんでした。Linux版かどうか確かめてください。"
+                with z.open(members[0]) as fi, open(dst, "wb") as fo:
+                    shutil.copyfileobj(fi, fo)
+        elif n.endswith((".tar.gz", ".tgz", ".tar.xz")):
+            with tarfile.open(src) as t:
+                members = [m for m in t.getmembers() if m.isfile() and Path(m.name).name in TS_NAMES]
+                if not members:
+                    return None, "このファイルの中にtsMuxeR本体が見つかりませんでした。"
+                with t.extractfile(members[0]) as fi, open(dst, "wb") as fo:
+                    shutil.copyfileobj(fi, fo)
+        elif src.name in TS_NAMES:
+            if src.resolve() != dst.resolve():
+                shutil.copyfile(src, dst)
+        elif n.endswith(".appimage"):
+            return None, ("これは画面つきの tsMuxerGUI（AppImage）です。\n"
+                          "かさね窓では、同じページにある「linux」のzipを使ってください。")
+        else:
+            return None, "このファイルは使えません。tsMuxeRのLinux版のzipを選んでください。"
+    except Exception as e:
+        return None, f"取り出しに失敗しました：{e}"
+    dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    ver = test_tsmuxer(dst)
+    if not ver:
+        return None, ("取り出しましたが、動きませんでした。\n"
+                      "Windows版やMac版のzipではないか確かめてください。")
+    return str(dst), ver
+
+
+class TsSetupDialog(QDialog):
+    """tsMuxeRの準備を手伝う画面。"""
+
+    def __init__(self, parent, current=""):
+        super().__init__(parent)
+        self.setWindowTitle("tsMuxeRの準備")
+        self.resize(620, 480)
+        self.path = current
+        lay = QVBoxLayout(self)
+
+        self.state = QLabel()
+        self.state.setWordWrap(True)
+        lay.addWidget(self.state)
+
+        b1 = QGroupBox("手順1　tsMuxeRをダウンロードする")
+        l1 = QVBoxLayout(b1)
+        t = QLabel("下のボタンで配布ページを開き、いちばん上の版の「Assets」から、名前に "
+                   "<b>linux</b> が入っている <b>.zip</b> をダウンロードしてください。"
+                   "（AppImageや、win・macの入ったものではありません）")
+        t.setWordWrap(True)
+        l1.addWidget(t)
+        ob = QPushButton("配布ページを開く（GitHub）")
+        ob.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(TS_PAGE)))
+        l1.addWidget(ob)
+        lay.addWidget(b1)
+
+        b2 = QGroupBox("手順2　ダウンロードしたファイルを選ぶ（展開しなくて大丈夫です）")
+        l2 = QVBoxLayout(b2)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda it: self.install(it.data(Qt.UserRole)))
+        l2.addWidget(self.list)
+        r = QHBoxLayout()
+        rb = QPushButton("ダウンロードフォルダを探し直す")
+        rb.clicked.connect(self.refresh)
+        ub = QPushButton("選んだものを使う")
+        ub.clicked.connect(self.use_selected)
+        fb = QPushButton("ほかのファイルを選ぶ…")
+        fb.clicked.connect(self.pick_file)
+        r.addWidget(rb)
+        r.addWidget(ub)
+        r.addWidget(fb)
+        l2.addLayout(r)
+        lay.addWidget(b2)
+
+        self.msg = QLabel()
+        self.msg.setWordWrap(True)
+        lay.addWidget(self.msg)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("この設定で使う")
+        bb.button(QDialogButtonBox.Cancel).setText("閉じる")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        self.ok_btn = bb.button(QDialogButtonBox.Ok)
+        lay.addWidget(bb)
+
+        self.show_state()
+        self.refresh()
+
+    def show_state(self):
+        ver = test_tsmuxer(self.path) if self.path else None
+        if ver:
+            self.state.setText(f"<b style='color:#1a7f37'>✓ 使えます</b>　{ver}<br><small>{self.path}</small>")
+        else:
+            self.state.setText("<b style='color:#c0392b'>✗ tsMuxeRがまだ使えません。</b>"
+                               "　下の手順で準備しましょう（1回だけで大丈夫です）。")
+        self.ok_btn.setEnabled(bool(ver))
+
+    def refresh(self):
+        self.list.clear()
+        files = find_downloaded()
+        for f in files:
+            it = QListWidgetItem(f"{f.name}　（{f.parent}）")
+            it.setData(Qt.UserRole, str(f))
+            self.list.addItem(it)
+        if files:
+            self.list.setCurrentRow(0)
+            self.msg.setText("ダウンロードフォルダで見つかりました。いちばん上が新しいものです。")
+        else:
+            self.msg.setText("ダウンロードフォルダにはまだありません。手順1でダウンロードしたら"
+                             "「探し直す」を押してください。")
+
+    def use_selected(self):
+        it = self.list.currentItem()
+        if it:
+            self.install(it.data(Qt.UserRole))
+
+    def pick_file(self):
+        f, _ = QFileDialog.getOpenFileName(self, "tsMuxeRのファイルを選ぶ", str(Path.home()),
+                                           "tsMuxeR (*.zip *.tar.gz *.tgz *.tar.xz tsMuxeR tsmuxer);;すべて (*)")
+        if f:
+            self.install(f)
+
+    def install(self, f):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            path, text = install_tsmuxer(f)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if path:
+            self.path = path
+            self.msg.setText(f"<b>準備できました！</b> {path} に置きました。"
+                             "「この設定で使う」を押してください。")
+        else:
+            self.msg.setText("<b style='color:#c0392b'>うまくいきませんでした。</b> " + text.replace("\n", "<br>"))
+        self.show_state()
+
+
+def can_copy_video(info):
+    """映像を作り直さずにそのまま使えそうか。"""
+    v = info.get("v")
+    if not v:
+        return False
+    if v["codec"] != "h264":
+        return False
+    if v["pix_fmt"] not in ("yuv420p", "yuvj420p"):
+        return False
+    if v["level"] and v["level"] > 41:
+        return False
+    return True
+
+
+def dir_size(p):
+    p = Path(p)
+    if p.is_file():
+        return p.stat().st_size
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+
+
+# ---------------------------------------------------------------- 画面
+class MainWindow(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {VERSION} － 動画をBlu-ray（BDMV）にまとめる")
+        self.resize(900, 680)
+        self.setAcceptDrops(True)
+        self.settings = QSettings(APP_ID, APP_ID)
+
+        self.proc = None
+        self.steps = []
+        self.step_index = 0
+        self.work_dir = None
+        self.converted = []
+        self.cancelled = False
+
+        lay = QVBoxLayout(self)
+
+        # --- ファイル一覧
+        box = QGroupBox("1. 動画を並べる（この順番で1本につながります。ドラッグ＆ドロップでも追加できます）")
+        bl = QVBoxLayout(box)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["ファイル", "長さ", "映像", "音声", "判定"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setColumnWidth(0, 300)
+        self.tree.setColumnWidth(1, 100)
+        self.tree.setColumnWidth(2, 190)
+        self.tree.setColumnWidth(3, 110)
+        bl.addWidget(self.tree)
+        row = QHBoxLayout()
+        for text, fn in (("追加…", self.add_dialog), ("削除", self.remove_sel),
+                         ("▲ 上へ", lambda: self.move_sel(-1)),
+                         ("▼ 下へ", lambda: self.move_sel(1)),
+                         ("全部消す", self.tree.clear)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch()
+        self.total_label = QLabel("合計 0本")
+        row.addWidget(self.total_label)
+        bl.addLayout(row)
+        lay.addWidget(box, 3)
+
+        # --- 設定
+        box2 = QGroupBox("2. 作り方")
+        fl = QFormLayout(box2)
+
+        self.mode = QComboBox()
+        self.mode.addItem("速い：映像はそのまま（H.264のみ・全部同じ画面サイズの時）", "copy")
+        self.mode.addItem("確実：映像もBlu-ray向けに作り直す（時間がかかります）", "encode")
+        fl.addRow("映像", self.mode)
+
+        self.abitrate = QComboBox()
+        for b in ("640k", "448k", "384k", "256k"):
+            self.abitrate.addItem(f"AC3 {b}", b)
+        fl.addRow("音声", self.abitrate)
+
+        self.out_type = QComboBox()
+        self.out_type.addItem("BDMVフォルダ（K3bなどで焼く）", "folder")
+        self.out_type.addItem("ISOファイル（1つのファイル）", "iso")
+        fl.addRow("出力の形", self.out_type)
+
+        orow = QHBoxLayout()
+        self.out_edit = QLineEdit(self.settings.value("out_dir", str(Path.home() / "Videos")))
+        ob = QPushButton("選ぶ…")
+        ob.clicked.connect(self.choose_out)
+        orow.addWidget(self.out_edit)
+        orow.addWidget(ob)
+        fl.addRow("保存先フォルダ", orow)
+
+        self.name_edit = QLineEdit(self.settings.value("disc_name", "MY_BLURAY"))
+        fl.addRow("ディスク名", self.name_edit)
+
+        self.chapters = QCheckBox("動画のつなぎ目にチャプターを入れる")
+        self.chapters.setChecked(True)
+        self.keep_work = QCheckBox("途中のファイルを残す（調べ物用）")
+        crow = QHBoxLayout()
+        crow.addWidget(self.chapters)
+        crow.addWidget(self.keep_work)
+        crow.addStretch()
+        fl.addRow("", crow)
+
+        trow = QHBoxLayout()
+        saved = self.settings.value("tsmuxer", "") or ""
+        if not (saved and os.access(saved, os.X_OK)):
+            saved = find_tsmuxer()
+        self.ts_edit = QLineEdit(saved)
+        self.ts_edit.setPlaceholderText("tsMuxeRが見つかりません。場所を指定してください")
+        tb = QPushButton("選ぶ…")
+        tb.clicked.connect(self.choose_ts)
+        hb = QPushButton("準備を手伝う…")
+        hb.clicked.connect(self.open_ts_setup)
+        trow.addWidget(self.ts_edit)
+        trow.addWidget(tb)
+        trow.addWidget(hb)
+        fl.addRow("tsMuxeRの場所", trow)
+        lay.addWidget(box2)
+
+        # --- 実行
+        rrow = QHBoxLayout()
+        self.run_btn = QPushButton("3. Blu-rayを作る")
+        self.run_btn.setMinimumHeight(40)
+        self.run_btn.clicked.connect(self.start)
+        self.stop_btn = QPushButton("中止")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.cancel)
+        rrow.addWidget(self.run_btn, 3)
+        rrow.addWidget(self.stop_btn, 1)
+        lay.addLayout(rrow)
+
+        self.status = QLabel("動画を追加してください。")
+        lay.addWidget(self.status)
+        self.bar = QProgressBar()
+        lay.addWidget(self.bar)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(3000)
+        lay.addWidget(self.log, 2)
+
+        if not shutil.which("ffmpeg"):
+            self.say("⚠ ffmpegが見つかりません。端末で  sudo apt install ffmpeg  を実行してください。")
+        if not self.ts_edit.text():
+            self.say("⚠ tsMuxeRがまだ準備できていません。「準備を手伝う…」から案内します。")
+            QTimer.singleShot(300, self.open_ts_setup)
+
+    # ---------------------------------------------------- ファイル操作
+    def say(self, text):
+        self.log.appendPlainText(text)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls()]
+        self.add_files(sorted(paths))
+
+    def add_dialog(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "動画を選ぶ", self.settings.value("in_dir", str(Path.home())),
+            "動画 (*.mp4 *.m4v *.mov *.mkv *.ts *.m2ts *.mts *.avi *.webm);;すべて (*)")
+        if files:
+            self.settings.setValue("in_dir", str(Path(files[0]).parent))
+            self.add_files(files)
+
+    def add_files(self, paths):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for p in paths:
+                p = Path(p)
+                if p.is_dir() or p.suffix.lower() not in VIDEO_EXTS:
+                    continue
+                info = probe(p)
+                if not info or not info["v"]:
+                    self.say(f"✗ 読めませんでした: {p.name}")
+                    continue
+                v, a = info["v"], info["a"]
+                it = QTreeWidgetItem([
+                    p.name, fmt_time(info["duration"])[:8],
+                    f'{v["codec"]} {v["w"]}x{v["h"]} {v["fps"]:.3f}fps',
+                    f'{a["codec"]} {a["ch"]}ch' if a else "なし（無音を入れます）",
+                    "そのまま可" if can_copy_video(info) else "作り直しが必要",
+                ])
+                it.setData(0, Qt.UserRole, info)
+                it.setToolTip(0, str(p))
+                self.tree.addTopLevelItem(it)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.update_total()
+
+    def remove_sel(self):
+        for it in self.tree.selectedItems():
+            self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(it))
+        self.update_total()
+
+    def move_sel(self, d):
+        it = self.tree.currentItem()
+        if not it:
+            return
+        i = self.tree.indexOfTopLevelItem(it)
+        j = i + d
+        if 0 <= j < self.tree.topLevelItemCount():
+            self.tree.takeTopLevelItem(i)
+            self.tree.insertTopLevelItem(j, it)
+            self.tree.setCurrentItem(it)
+
+    def infos(self):
+        return [self.tree.topLevelItem(i).data(0, Qt.UserRole)
+                for i in range(self.tree.topLevelItemCount())]
+
+    def update_total(self):
+        inf = self.infos()
+        total = sum(i["duration"] for i in inf)
+        self.total_label.setText(f"合計 {len(inf)}本・{fmt_time(total)[:8]}")
+        self.status.setText("準備ができたら「3. Blu-rayを作る」を押してください。" if inf
+                            else "動画を追加してください。")
+
+    def choose_out(self):
+        d = QFileDialog.getExistingDirectory(self, "保存先フォルダ", self.out_edit.text())
+        if d:
+            self.out_edit.setText(d)
+
+    def open_ts_setup(self):
+        dlg = TsSetupDialog(self, self.ts_edit.text().strip())
+        if dlg.exec() == QDialog.Accepted and dlg.path:
+            self.ts_edit.setText(dlg.path)
+            self.settings.setValue("tsmuxer", dlg.path)
+            self.say(f"✓ tsMuxeRの準備ができました: {dlg.path}")
+            return True
+        return False
+
+    def choose_ts(self):
+        f, _ = QFileDialog.getOpenFileName(self, "tsMuxeRを選ぶ", str(Path.home()))
+        if f:
+            self.ts_edit.setText(f)
+
+    # ---------------------------------------------------- 実行前の確認
+    def check_before(self, infos, mode):
+        if not infos:
+            return "動画を追加してください。"
+        if not shutil.which("ffmpeg"):
+            return "ffmpegが見つかりません。sudo apt install ffmpeg で入れてください。"
+        ts = self.ts_edit.text().strip()
+        if not ts or not os.access(ts, os.X_OK) or not test_tsmuxer(ts):
+            return "TSMUXER"
+        if mode == "copy":
+            bad = [Path(i["path"]).name for i in infos if not can_copy_video(i)]
+            if bad:
+                return ("次の動画は映像をそのまま使えません。\n「確実：映像も作り直す」を選んでください。\n\n"
+                        + "\n".join(bad))
+            first = infos[0]["v"]
+            for i in infos[1:]:
+                v = i["v"]
+                if (v["w"], v["h"], v["fps_str"]) != (first["w"], first["h"], first["fps_str"]):
+                    return ("画面サイズかフレームレートが違う動画が混ざっています。\n"
+                            "つなげるには「確実：映像も作り直す」を選んでください。\n\n"
+                            f"{Path(i['path']).name}: {v['w']}x{v['h']} {v['fps']:.3f}fps")
+        out = Path(self.out_edit.text()).expanduser()
+        if not out.is_dir():
+            return "保存先フォルダがありません。"
+        return ""
+
+    # ---------------------------------------------------- 実行
+    def start(self):
+        infos = self.infos()
+        mode = self.mode.currentData()
+        err = self.check_before(infos, mode)
+        if err == "TSMUXER":
+            if not self.open_ts_setup():
+                return
+            err = self.check_before(infos, mode)
+            if err == "TSMUXER":
+                return
+        if err:
+            QMessageBox.warning(self, APP_NAME, err)
+            return
+
+        name = "".join(c for c in self.name_edit.text().strip() if c.isalnum() or c in "_-") or "MY_BLURAY"
+        out_dir = Path(self.out_edit.text()).expanduser()
+        if self.out_type.currentData() == "iso":
+            self.target = out_dir / f"{name}.iso"
+        else:
+            self.target = out_dir / name
+        if self.target.exists():
+            r = QMessageBox.question(self, APP_NAME, f"{self.target.name} はもうあります。上書きしますか？")
+            if r != QMessageBox.Yes:
+                return
+            if self.target.is_dir():
+                shutil.rmtree(self.target)
+            else:
+                self.target.unlink()
+
+        self.settings.setValue("out_dir", str(out_dir))
+        self.settings.setValue("disc_name", name)
+        self.settings.setValue("tsmuxer", self.ts_edit.text().strip())
+
+        cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "kasanemado"
+        self.work_dir = cache / time.strftime("work-%Y%m%d-%H%M%S")
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+        self.infos_run = infos
+        self.mode_run = mode
+        self.total_dur = sum(i["duration"] for i in infos) or 1.0
+        self.done_dur = 0.0
+        self.converted = []
+        self.cancelled = False
+        self.step_index = 0
+        self.steps = [("ffmpeg", i) for i in range(len(infos))] + [("tsmuxer", None)]
+
+        self.log.clear()
+        self.say(f"■ {APP_NAME} {VERSION}　{len(infos)}本 → {self.target}")
+        self.say(f"  作業フォルダ: {self.work_dir}")
+        self.set_running(True)
+        self.next_step()
+
+    def set_running(self, on):
+        self.run_btn.setEnabled(not on)
+        self.stop_btn.setEnabled(on)
+        self.tree.setEnabled(not on)
+
+    def next_step(self):
+        if self.cancelled:
+            return
+        if self.step_index >= len(self.steps):
+            self.finish_ok()
+            return
+        kind, idx = self.steps[self.step_index]
+        if kind == "ffmpeg":
+            self.run_ffmpeg(idx)
+        else:
+            self.run_tsmuxer()
+
+    def run_ffmpeg(self, idx):
+        info = self.infos_run[idx]
+        src = info["path"]
+        dst = self.work_dir / f"{idx + 1:03d}.mkv"
+        self.cur_dst = dst
+        self.cur_dur = info["duration"] or 1.0
+        n = len(self.infos_run)
+        self.status.setText(f"変換中 {idx + 1}/{n}: {Path(src).name}")
+        self.say(f"\n▶ [{idx + 1}/{n}] {Path(src).name}")
+
+        args = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-i", src]
+        has_audio = info["a"] is not None
+        if not has_audio:
+            args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        args += ["-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0",
+                 "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"]
+
+        if self.mode_run == "copy":
+            args += ["-c:v", "copy"]
+        else:
+            first = self.infos_run[0]["v"]
+            fps = first["fps_str"]
+            g = max(1, round(first["fps"])) if first["fps"] else 24
+            args += [
+                "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,"
+                       "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p",
+                "-r", fps,
+                "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-profile:v", "high", "-level:v", "4.1",
+                "-x264-params", f"bluray-compat=1:vbv-maxrate=35000:vbv-bufsize=30000:"
+                                f"keyint={g}:min-keyint=1:bframes=3:b-pyramid=strict:"
+                                f"slices=4:aud=1:nal-hrd=vbr",
+            ]
+
+        # つなぎ目で困らないよう、全部の動画のチャンネル数をそろえる（最低2ch・最大5.1ch）
+        ch = max([2] + [min(i["a"]["ch"] or 2, 6) for i in self.infos_run if i["a"]])
+        args += ["-c:a", "ac3", "-b:a", self.abitrate.currentData(),
+                 "-ar", "48000", "-ac", str(ch)]
+        if not has_audio:
+            args += ["-shortest"]
+        args += [str(dst)]
+
+        self.start_proc("ffmpeg", args, self.on_ffmpeg_out, self.on_ffmpeg_done)
+
+    def on_ffmpeg_out(self, text):
+        for line in text.splitlines():
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                try:
+                    t = int(line.split("=", 1)[1]) / 1_000_000
+                except ValueError:
+                    continue
+                t = min(t, self.cur_dur)
+                # 全体の9割を変換、1割をtsMuxeRに割り当てる
+                self.bar.setValue(int((self.done_dur + t) / self.total_dur * 90))
+
+    def on_ffmpeg_done(self, ok):
+        if not ok:
+            return self.fail("ffmpegの変換に失敗しました。下のログを見てください。")
+        info = probe(self.cur_dst)
+        dur = info["duration"] if info else self.cur_dur
+        self.converted.append((self.cur_dst, dur))
+        self.done_dur += self.cur_dur
+        self.say(f"  ✓ できました（{fmt_time(dur)[:8]}）")
+        self.step_index += 1
+        self.next_step()
+
+    def run_tsmuxer(self):
+        self.status.setText("Blu-rayの形にまとめています（tsMuxeR）…")
+        self.say("\n▶ tsMuxeRでまとめます")
+        files = "+".join(f'"{p}"' for p, _ in self.converted)
+
+        opts = ["--no-pcr-on-video-pid", "--new-audio-pes", "--blu-ray", "--vbr",
+                "--vbv-len=500", f'--label="{self.name_edit.text().strip() or "MY_BLURAY"}"']
+        if self.chapters.isChecked():
+            marks, t = [], 0.0
+            for _, d in self.converted:
+                marks.append(fmt_time(t))
+                t += d
+            opts.append("--custom-chapters=" + ";".join(marks))
+        else:
+            opts.append("--auto-chapters=0")
+
+        meta = (
+            "MUXOPT " + " ".join(opts) + "\n"
+            f"V_MPEG4/ISO/AVC, {files}, track=1\n"
+            f"A_AC3, {files}, track=2\n"
+        )
+        meta_path = self.work_dir / "kasanemado.meta"
+        meta_path.write_text(meta, encoding="utf-8")
+        self.say("  （設定ファイル）\n" + meta.strip())
+
+        self.start_proc(self.ts_edit.text().strip(), [str(meta_path), str(self.target)],
+                        self.on_ts_out, self.on_ts_done)
+
+    def on_ts_out(self, text):
+        for line in text.splitlines():
+            line = line.strip()
+            if "% complete" in line:
+                try:
+                    pct = float(line.split("%")[0])
+                    self.bar.setValue(90 + int(pct / 10))
+                except ValueError:
+                    pass
+            elif line:
+                self.say("  " + line)
+
+    def on_ts_done(self, ok):
+        if not ok:
+            return self.fail("tsMuxeRでの作成に失敗しました。下のログを見てください。")
+        self.step_index += 1
+        self.next_step()
+
+    # ---------------------------------------------------- プロセスの共通処理
+    def start_proc(self, program, args, on_out, on_done):
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.SeparateChannels)
+
+        def read_out():
+            on_out(bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace"))
+
+        def read_err():
+            txt = bytes(self.proc.readAllStandardError()).decode("utf-8", "replace")
+            for line in txt.splitlines():
+                if line.strip():
+                    if program == "ffmpeg":
+                        self.say("  " + line)
+                    else:
+                        on_out(line)
+
+        def done(code, status):
+            if self.cancelled:
+                return
+            on_done(status == QProcess.NormalExit and code == 0)
+
+        def error(err):
+            if err == QProcess.FailedToStart and not self.cancelled:
+                self.fail(f"{program} を起動できませんでした。")
+
+        self.proc.readyReadStandardOutput.connect(read_out)
+        self.proc.readyReadStandardError.connect(read_err)
+        self.proc.finished.connect(done)
+        self.proc.errorOccurred.connect(error)
+        self.proc.start(program, args)
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            self.proc.kill()
+            self.proc.waitForFinished(3000)
+        self.say("\n■ 中止しました。")
+        self.status.setText("中止しました。")
+        self.cleanup(force=True)
+        self.set_running(False)
+
+    def fail(self, msg):
+        self.say("\n✗ " + msg)
+        self.status.setText("失敗しました。")
+        self.set_running(False)
+        self.say(f"  作業フォルダは残しています: {self.work_dir}")
+        QMessageBox.critical(self, APP_NAME, msg)
+
+    def cleanup(self, force=False):
+        if self.work_dir and self.work_dir.exists() and (force or not self.keep_work.isChecked()):
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+    def finish_ok(self):
+        self.bar.setValue(100)
+        size = dir_size(self.target) if self.target.exists() else 0
+        if size <= BD25_LIMIT:
+            disc = "BD-R 25GB に入ります。"
+        elif size <= BD50_LIMIT:
+            disc = "25GBには入りません。BD-R 50GB（2層）が必要です。"
+        else:
+            disc = "⚠ 50GBにも入りません。動画を分けてください。"
+        self.say(f"\n■ 完成しました: {self.target}\n  大きさ: {fmt_size(size)}　{disc}")
+        if self.out_type.currentData() == "folder":
+            self.say("  焼くとき：K3bで「データプロジェクト」を作り、BDMVフォルダとCERTIFICATEフォルダを"
+                     "ディスクのいちばん上に置いてください（フォルダ名ごと入れないこと）。")
+        self.status.setText(f"完成：{self.target.name}（{fmt_size(size)}）")
+        self.cleanup()
+        self.set_running(False)
+        QMessageBox.information(self, APP_NAME, f"完成しました！\n{self.target}\n\n{fmt_size(size)}　{disc}")
+
+    def closeEvent(self, e):
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            r = QMessageBox.question(self, APP_NAME, "作成中です。中止して閉じますか？")
+            if r != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.cancel()
+        e.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_ID)
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        w.add_files(sys.argv[1:])
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
