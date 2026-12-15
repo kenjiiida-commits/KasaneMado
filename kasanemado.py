@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "かさね窓"
 APP_ID = "KasaneMado"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".webm"}
 BD25_LIMIT = 23.3 * 1024**3   # BD-R 25GBに実際に入るおよその量
@@ -443,6 +443,10 @@ class DriveToolDialog(QDialog):
     def run(self, program, args, on_done, progress=None, busy_text="調べています…"):
         self.out = ""
         self.raw.clear()
+        if program == "xorriso":
+            mp = release_drive(self.dev.currentText())
+            if mp:
+                self.raw.appendPlainText(f"（自動でマウントされていたディスクを外しました: {mp}）")
         self.raw.appendPlainText("$ " + program + " " + " ".join(args))
         self.busy(True, busy_text)
         self.proc = QProcess(self)
@@ -464,6 +468,9 @@ class DriveToolDialog(QDialog):
             self.busy(False)
             self.bar.setRange(0, 100)
             self.bar.setValue(100 if code == 0 else 0)
+            if is_busy(self.out):
+                self.summary.setText("<b style='color:#c0392b'>" + BUSY_TEXT.replace("\n", "<br>") + "</b>")
+                return
             on_done(code == 0 and status == QProcess.NormalExit, self.out)
 
         self.proc.readyReadStandardOutput.connect(read)
@@ -773,6 +780,36 @@ def list_drives():
     return [str(p) for p in sorted(Path("/dev").glob("sr[0-9]*"))]
 
 
+BUSY_TEXT = ("ドライブがほかで使われています。\n"
+             "ディスクをファイルマネージャーやK3bなどで開いていたら、閉じてからもう一度試してください。")
+
+
+def release_drive(dev):
+    """Ubuntuが自動でマウントしたディスクを外す（xorrisoがドライブを使えるように）。
+    外したらその場所を、外す必要がなければ空文字を返す。sudoはいらない。"""
+    if not dev or dev.startswith("stdio:"):
+        return ""
+    try:
+        mp = subprocess.run(["findmnt", "-n", "-o", "TARGET", "-S", dev],
+                            capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ""
+    if not mp:
+        return ""
+    for cmd in (["udisksctl", "unmount", "-b", dev], ["umount", dev]):
+        if shutil.which(cmd[0]):
+            try:
+                if subprocess.run(cmd, capture_output=True, timeout=30).returncode == 0:
+                    return mp
+            except Exception:
+                pass
+    return ""
+
+
+def is_busy(out):
+    return "busy" in out.lower() and ("Cannot acquire drive" in out or "Cannot open busy" in out)
+
+
 def media_info(dev):
     """xorrisoでドライブに入っているディスクを調べる。
     戻り値: {"ok":bool, "kind":str, "blank":bool, "rewritable":bool, "space":バイト数, "text":説明}"""
@@ -780,6 +817,7 @@ def media_info(dev):
     if not shutil.which("xorriso"):
         info["text"] = "xorrisoが入っていません（sudo apt install xorriso）"
         return info
+    release_drive(dev)
     try:
         r = subprocess.run(["xorriso", "-outdev", dev, "-toc", "-tell_media_space"],
                            capture_output=True, text=True, timeout=120)
@@ -787,6 +825,9 @@ def media_info(dev):
         info["text"] = f"ドライブを調べられませんでした：{e}"
         return info
     out = r.stdout + r.stderr
+    if is_busy(out):
+        info["text"] = BUSY_TEXT.replace("\n", " ")
+        return info
     status = ""
     for line in out.splitlines():
         if line.startswith("Media current:"):
@@ -1493,12 +1534,16 @@ class MainWindow(QWidget):
 
     def run_burn(self):
         iso = self.target
+        mp = release_drive(self.burn_dev)
+        if mp:
+            self.say(f"  自動でマウントされていたディスクを外しました: {mp}")
         size = iso.stat().st_size
         if self.burn_space and size > self.burn_space:
             return self.fail(f"ISO（{fmt_size(size)}）がディスク（{fmt_size(self.burn_space)}）に入りません。"
                              f"\nISOは残してあります: {iso}")
         self.status.setText(f"ディスクに書き込んでいます（{fmt_size(size)}）… 途中で止めないでください")
         self.say(f"\n▶ 書き込みます: {iso.name} → {self.burn_dev}")
+        self.burn_out = ""
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.start_proc("xorriso", ["-as", "cdrecord", "-v", f"dev={self.burn_dev}",
@@ -1506,6 +1551,7 @@ class MainWindow(QWidget):
                         self.on_burn_out, self.on_burn_done)
 
     def on_burn_out(self, text):
+        self.burn_out = getattr(self, "burn_out", "") + text + "\n"
         for line in text.splitlines():
             m = re.search(r"(\d+)\s+of\s+(\d+)\s+MB written", line)
             if m:
@@ -1517,6 +1563,8 @@ class MainWindow(QWidget):
                 self.say("  " + line.strip())
 
     def on_burn_done(self, ok):
+        if not ok and is_busy(getattr(self, "burn_out", "")):
+            return self.fail(BUSY_TEXT + f"\nISOは残してあります: {self.target}")
         if not ok:
             return self.fail("ディスクへの書き込みに失敗しました。下のログを見てください。"
                              f"\nISOは残してあります: {self.target}")

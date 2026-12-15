@@ -42,12 +42,12 @@
 
 ## インストール
 
-[Releases](../../releases) から `kasanemado_0.4.0_all.deb` をダウンロードして、ダブルクリックで入れてください。
+[Releases](../../releases) から `kasanemado_0.4.1_all.deb` をダウンロードして、ダブルクリックで入れてください。
 
 端末からなら：
 
 ```bash
-sudo apt install ./kasanemado_0.4.0_all.deb
+sudo apt install ./kasanemado_0.4.1_all.deb
 ```
 
 PySide6が入らない場合は、次も実行してください。
